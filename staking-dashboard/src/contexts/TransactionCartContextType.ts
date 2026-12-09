@@ -1,3 +1,4 @@
+import type { SendContext } from "@/utils/txOutcome"
 import type { Address } from "viem"
 import { ATPStakingStepsWithTransaction } from "./ATPStakingStepsContext"
 
@@ -227,6 +228,9 @@ interface BaseCartItem<T extends TransactionType, M> {
   metadata?: M
   status?: TransactionStatus
   txHash?: string
+  /** Context of the send of `txHash`, persisted so that tracking after a page
+   *  reload can still recognise a sped-up or replaced transaction. */
+  sendContext?: SendContext
   safeTxHash?: string
   error?: string
 }

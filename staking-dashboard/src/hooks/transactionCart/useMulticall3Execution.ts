@@ -6,6 +6,8 @@ import { Multicall3Abi, MULTICALL3_ADDRESS } from "@/contracts/abis/Multicall3"
 import { isUserRejection } from "@/utils/transactionCart"
 import { parseContractError } from "@/utils/parseContractError"
 import { useAlert } from "@/contexts/AlertContext"
+import { resolveOutcome, toSendContext, EXECUTOR_MAX_WAIT_MS, type ExpectedCall } from "@/utils/txOutcome"
+import { applyTxOutcome, outcomeError, watchForLateBroadcast, OUTCOME_MESSAGES } from "./applyTxOutcome"
 
 /**
  * Batched-execution path that routes the whole pending-cart through a single
@@ -550,28 +552,60 @@ export function useMulticall3Execution({
 
       // 3d. Send. Default gas estimation by viem; the chunker already kept us under
       //     a safe fraction of the block gas limit so this rarely surprises.
+      const isChunkEntry = (t: CartTransaction) => chunk.some((p) => p.id === t.id)
+      let expected: ExpectedCall | undefined
       try {
         const data = buildAggregateCalldata(chunk)
-        const hash = await walletClient.sendTransaction({
-          to: MULTICALL3_ADDRESS,
-          data,
-          value: 0n,
-        })
+        const signer = walletClient.account?.address
+        // Best effort: an RPC error here must not block the send.
+        const before = signer
+          ? await Promise.all([
+              publicClient.getTransactionCount({ address: signer, blockTag: 'pending' }),
+              publicClient.getBlockNumber(),
+            ]).catch(() => null)
+          : null
+        expected = signer
+          ? { from: signer, to: MULTICALL3_ADDRESS, data, value: 0n, nonce: before?.[0], fromBlock: before?.[1] }
+          : undefined
+        let hash: `0x${string}`
+        try {
+          hash = await walletClient.sendTransaction({
+            to: MULTICALL3_ADDRESS,
+            data,
+            value: 0n,
+          })
+        } catch (sendError) {
+          const sendMessage = sendError instanceof Error ? sendError.message : String(sendError)
+          if (!isUserRejection(sendMessage) && expected?.nonce !== undefined) {
+            watchForLateBroadcast(publicClient, setTransactions, chunk.map((p) => p.id), { ...expected, nonce: expected.nonce })
+          }
+          throw sendError
+        }
+        const sentAt = Date.now()
+        const sendContext = expected ? toSendContext(expected, sentAt) : undefined
         setTransactions((prev) => prev.map((t) =>
-          chunk.some((p) => p.id === t.id) ? { ...t, txHash: hash } : t,
+          isChunkEntry(t) ? { ...t, txHash: hash, sendContext } : t,
         ))
 
-        const receipt = await publicClient.waitForTransactionReceipt({ hash })
-        if (receipt.status !== 'success') {
-          throw new Error(`Multicall3 transaction reverted on-chain${chunkLabel}`)
+        // Use the on-chain outcome: a timeout or an RPC error does not mean
+        // the batch failed, and a replacement is not the queued batch.
+        // After EXECUTOR_MAX_WAIT_MS the entries stay executing and
+        // useTransactionTracking takes over.
+        const outcome = await resolveOutcome(publicClient, hash, { expected, sentAt, maxWaitMs: EXECUTOR_MAX_WAIT_MS })
+        applyTxOutcome(setTransactions, isChunkEntry, outcome)
+        const stop = outcomeError(outcome)
+        if (stop) {
+          throw outcome.kind === 'reverted'
+            ? new Error(`Multicall3 transaction reverted on-chain${chunkLabel}`)
+            : stop
         }
-        setTransactions((prev) => prev.map((t) =>
-          chunk.some((p) => p.id === t.id)
-            ? { ...t, status: 'completed' as TransactionStatus, txHash: hash }
-            : t,
-        ))
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : 'Unknown error'
+        if (OUTCOME_MESSAGES.has(errorMessage) || errorMessage.startsWith('Multicall3 transaction reverted on-chain')) {
+          // Status already written from the on-chain outcome (or left
+          // `executing` for tracking); do not overwrite it.
+          throw error
+        }
         if (isUserRejection(errorMessage)) {
           // Reset just THIS chunk to pending (downstream chunks were never touched).
           setTransactions((prev) => prev.map((t) =>
