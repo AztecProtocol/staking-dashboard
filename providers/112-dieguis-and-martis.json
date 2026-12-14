@@ -6,5 +6,11 @@
       "providerWebsite": "https://github.com/dieguis-and-martis",
       "providerLogoUrl": "https://raw.githubusercontent.com/dieguis-and-martis/media/main/logo.png",
       "discordUsername": "",
-      "providerSelfStake": ["0xC3aC6228DcEd0e65FCc8255d6831f020877c6b5A"]
+      "providerSelfStake": [
+        "0xC3aC6228DcEd0e65FCc8255d6831f020877c6b5A",
+        "0xdEA526AC3532CE81335ca1f8e687539A8e6F5e3b",
+        "0x4683cdfbFBD6DCA1C0f91779563F58aA79782C91",
+        "0x15fFC99F98e522D44f8d1D8c7AcBD35478ebd54D",
+        "0x7308Ae5Cdc87cC827Dc5A58367Ec3BfeDE0859Ce"
+      ]
   }
