@@ -6,6 +6,8 @@ import { UnstakeStepType } from "@/contexts/TransactionCartContext"
 import { isUserRejection } from "@/utils/transactionCart"
 import { parseContractError } from "@/utils/parseContractError"
 import { useAlert } from "@/contexts/AlertContext"
+import { resolveOutcome, toSendContext, fromSendContext, EXECUTOR_MAX_WAIT_MS, type ExpectedCall } from "@/utils/txOutcome"
+import { applyTxOutcome, outcomeError, watchForLateBroadcast, OUTCOME_MESSAGES } from "./applyTxOutcome"
 
 /**
  * Per-entry execute-time safety checks. Captures invariants that can ONLY be
@@ -97,34 +99,76 @@ export function useEOAExecution({
         ))
 
         let hash: `0x${string}`
+        let expected: ExpectedCall | undefined
+        let sentAt: number | undefined
 
         if (tx.txHash) {
           hash = tx.txHash as `0x${string}`
+          expected = tx.sendContext ? fromSendContext(tx.sendContext) : undefined
+          sentAt = tx.sendContext?.sentAt
         } else {
-          // Send transaction using raw transaction data
-          hash = await walletClient.sendTransaction({
+          // Record where the sender's nonce stands before the wallet request,
+          // so a transaction the wallet broadcasts despite returning an error
+          // (e.g. an expired WalletConnect request) can still be found.
+          // Best effort: an RPC error here must not block the send.
+          const before = await Promise.all([
+            publicClient.getTransactionCount({ address: signerAddress, blockTag: 'pending' }),
+            publicClient.getBlockNumber(),
+          ]).catch(() => null)
+          expected = {
+            from: signerAddress,
             to: tx.transaction.to,
             data: tx.transaction.data,
-            value: tx.transaction.value,
-          })
+            value: tx.transaction.value ?? 0n,
+            nonce: before?.[0],
+            fromBlock: before?.[1],
+          }
+          try {
+            // Send transaction using raw transaction data
+            hash = await walletClient.sendTransaction({
+              to: tx.transaction.to,
+              data: tx.transaction.data,
+              value: tx.transaction.value,
+            })
+          } catch (sendError) {
+            const sendMessage = sendError instanceof Error ? sendError.message : String(sendError)
+            if (!isUserRejection(sendMessage) && expected.nonce !== undefined) {
+              watchForLateBroadcast(publicClient, setTransactions, [tx.id], { ...expected, nonce: expected.nonce })
+            }
+            throw sendError
+          }
 
-          // Store hash immediately after sending (before waiting for receipt)
+          // Store hash and send context immediately after sending (before
+          // waiting), so tracking can resume after a reload.
+          sentAt = Date.now()
+          const sendContext = toSendContext(expected, sentAt)
           setTransactions(prev => prev.map(t =>
-            t.id === tx.id ? { ...t, txHash: hash } : t
+            t.id === tx.id ? { ...t, txHash: hash, sendContext } : t
           ))
         }
 
-        // Wait for confirmation
-        await publicClient.waitForTransactionReceipt({ hash })
-
-        // Mark as completed with transaction hash
-        setTransactions(prev => prev.map(t =>
-          t.id === tx.id
-            ? { ...t, status: 'completed' as TransactionStatus, txHash: hash }
-            : t
-        ))
+        // Use the on-chain outcome: a timeout or an RPC error does not mean the
+        // transaction failed, and a replacement is not the queued action.
+        // After EXECUTOR_MAX_WAIT_MS the entry stays executing and
+        // useTransactionTracking takes over.
+        const outcome = await resolveOutcome(publicClient, hash, {
+          expected,
+          sentAt,
+          maxWaitMs: EXECUTOR_MAX_WAIT_MS,
+        })
+        applyTxOutcome(setTransactions, t => t.id === tx.id, outcome)
+        const stop = outcomeError(outcome)
+        // `unknown` leaves the entry executing (useTransactionTracking keeps
+        // polling); every non-success outcome stops the rest of the cart.
+        if (stop) throw stop
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : 'Unknown error'
+
+        if (OUTCOME_MESSAGES.has(errorMessage)) {
+          // Status already written from the on-chain outcome (or left
+          // `executing` for tracking); do not overwrite it.
+          throw error
+        }
 
         if (isUserRejection(errorMessage)) {
           // Reset to pending if user rejected

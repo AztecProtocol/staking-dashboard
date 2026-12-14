@@ -21,6 +21,7 @@ import type {
   AddTransactionOptions,
   TransactionCartContextType
 } from "./TransactionCartContextType"
+import { PENDING_CONFIRMATION_MESSAGE } from "@/utils/txOutcome"
 import { ClaimStepType, ClaimStepTypeName, UnstakeStepType, UnstakeStepTypeName, ActionStepType, ActionStepTypeName } from "./TransactionCartContextType"
 
 // Re-export types for backwards compatibility
@@ -309,7 +310,8 @@ export function TransactionCartProvider({ children }: TransactionCartProviderPro
     } catch (error) {
       console.error("Error executing transactions:", error)
       const errorMessage = error instanceof Error ? error.message : "Failed to execute transactions"
-      showAlert("error", errorMessage)
+      // A sent transaction that is not confirmed yet is not an error.
+      showAlert(errorMessage === PENDING_CONFIRMATION_MESSAGE ? "info" : "error", errorMessage)
     } finally {
       setIsExecuting(false)
       setCurrentExecutingId(null)
