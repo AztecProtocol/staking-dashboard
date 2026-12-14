@@ -45,6 +45,11 @@ the image and invokes `scripts/box-deploy.sh` on the box via SSM. Metadata-only 
 restart in place (seconds); pass `new_schema` for indexing-code changes and the script runs
 the A/B rebuild-from-cache + parity check + flip automatically.
 
+Each deploy first removes images that no container uses (the serving image, Postgres and Caddy
+stay), so old images do not fill the 30GB root disk. The indexer containers get a json-file log
+limit of 3 x 50MB through the override file the script writes; the compose file itself is only
+written at first boot.
+
 ## Deploy
 ```sh
 cd atp-indexer/single-instance
