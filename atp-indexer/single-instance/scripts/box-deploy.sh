@@ -36,6 +36,19 @@ current_image() {
   sed -n 's/^ *image: *//p' docker-compose.override.yml 2>/dev/null || true
 }
 
+# Docker keeps a container's json-file log with no size limit, and the indexer logs ~90MB a day,
+# so the log alone grew to several GB on the 30GB root disk. The compose file is written only at
+# first boot (user_data), so the limit is set here, in the files this script writes on every deploy.
+log_limits() {
+  cat <<'YAML'
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+YAML
+}
+
 write_override() { # $1=image $2=schema
   cat > docker-compose.override.yml <<EOF
 # Written by box-deploy.sh — the currently served image + schema.
@@ -44,6 +57,7 @@ services:
     image: $1
     environment:
       DATABASE_SCHEMA: "$2"
+$(log_limits)
 EOF
 }
 
@@ -55,6 +69,14 @@ wait_ready() { # $1=service $2=port $3=timeout_s
   return 1
 }
 
+# Every deploy pulls a new image and nothing removed the old ones, so a box filled its root disk
+# (where Docker keeps images) and the next pull failed with "no space left on device". Remove the
+# images no container uses before the pull. An image with a container, running or stopped, stays:
+# the serving image (the rollback target below), Postgres, Caddy, and a builder still in place. A
+# removed image is pulled again from ECR if a later deploy asks for it.
+# This runs first, before the steps below write to the root disk.
+docker image prune -af 2>&1 | tail -1 || true
+echo "root disk: $(df -h / | awk 'NR==2 {print $3" used, "$4" free ("$5")"}')"
 ./refresh-ecr-login.sh >/dev/null
 [ -x ./fetch-env.sh ] && ./fetch-env.sh || true
 grep -q '^RPC_URL=' env/atp-indexer.env || { echo "env/atp-indexer.env not populated; aborting" >&2; exit 1; }
@@ -95,6 +117,7 @@ services:
       DATABASE_SCHEMA: "$NEW_SCHEMA"
       NODE_ENV: "production"
       PORT: "42069"
+$(log_limits)
     depends_on:
       local-postgres: { condition: service_healthy }
 EOF
