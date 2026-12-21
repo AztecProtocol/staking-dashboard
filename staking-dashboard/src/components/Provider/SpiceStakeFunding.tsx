@@ -18,7 +18,7 @@ import { fetchStakingData } from "@/hooks/atp/useAggregatedStakingData"
 import { SequencerStatus } from "@/hooks/rollup/sequencerStatus"
 import type { ProviderDetail } from "@/hooks/providers/useProviderDetail"
 import { formatBipsToPercentage } from "@/utils/formatNumber"
-import { aztec, checkDelivery, checkOriginal, creditedAttester, fundingCalls, shortfall, stakeKey, type Stake } from "./spiceStake"
+import { aztec, checkDelivery, checkOriginal, creditedAttester, fundingCalls, previousStake, shortfall, stakeKey, type Stake } from "./spiceStake"
 
 const api = "https://tx-submission-api.spicenet.io"
 const rpc: Record<number, string> = {
@@ -79,8 +79,9 @@ type Details = Awaited<ReturnType<typeof readStake>>
 export default function SpiceStakeFunding(props: Props) {
   const { owner, provider, onBack } = props
   const client = usePublicClient({ chainId: aztec.chainId })
+  const [verified, setVerified] = useState("")
   const details = useQuery({
-    queryKey: ["stake-funding", owner, provider.id],
+    queryKey: ["stake-funding", owner, provider.id, verified],
     queryFn: () => readStake(client!, owner, BigInt(provider.id)),
     enabled: !!client, retry: 1, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false,
   })
@@ -99,14 +100,21 @@ export default function SpiceStakeFunding(props: Props) {
     <div className="space-y-4 text-sm break-words">
       <h4 className="font-arizona-serif text-xl text-parchment">Delegate to {provider.name}</h4>
       {complete ? (
-        <p role="status">Your validator is active. <a className="text-accent" href={`https://etherscan.io/tx/${complete}`}>View delegation</a></p>
+        <>
+          <p role="status">Your validator is active. <a className="text-accent" href={`https://etherscan.io/tx/${complete}`}>View delegation</a></p>
+          <button type="button" className={primary} onClick={() => {
+            setVerified(complete)
+            setComplete("")
+            setBusy(false)
+          }}>Review another stake</button>
+        </>
       ) : details.isError ? (
         <p role="alert">{details.error.message}</p>
       ) : !details.data || !client ? <p role="status">Checking stake requirements…</p> : (
         <PrivyProvider appId="cmltzt02300i20cl8zqgzgho8" config={{
           supportedChains, loginMethods: ["wallet"], embeddedWallets: { ethereum: { createOnLogin: "all-users" } },
         }}>
-          <FundingAccount details={details.data} client={client} setBusy={setBusy} finish={finish} />
+          <FundingAccount verified={verified} details={details.data} client={client} setBusy={setBusy} finish={finish} />
         </PrivyProvider>
       )}
       <button type="button" disabled={busy && !complete} className={secondary} onClick={onBack}>Back to provider</button>
@@ -115,6 +123,7 @@ export default function SpiceStakeFunding(props: Props) {
 }
 
 interface PaymentProps {
+  verified: string
   details: Details
   client: PublicClient
   setBusy: (busy: boolean) => void
@@ -181,13 +190,16 @@ function FundingAccount(props: PaymentProps) {
   )
 }
 
-function Payment({ details, client, finish, embedded, setBusy }: PaymentProps & { embedded: Address }) {
+function Payment({ verified, details, client, finish, embedded, setBusy }: PaymentProps & { embedded: Address }) {
   const { owner, provider, threshold, version, rate, balance, allowance, slots } = details
   const approve = useApproveStakingRegistry(aztec.address)
   const delegate = useWalletStake()
   const { connector } = useAccount()
   const { transactions } = useTransactionCart()
-  const { requireTermsAcceptance } = useTermsModal()
+  const { hasAcceptedTerms, requireTermsAcceptance } = useTermsModal()
+  // Terms may stay open across quote refreshes. Acknowledge them separately
+  // so only a fresh click on the visible review can send a payment.
+  const reviewTerms = () => requireTermsAcceptance(() => undefined)
   const [stake] = useState<Stake>(() => ({
     ...details,
     approval: approve.buildRawTx(threshold),
@@ -195,8 +207,17 @@ function Payment({ details, client, finish, embedded, setBusy }: PaymentProps & 
   }))
   const key = stakeKey(stake)
   const activity = useSpiceActionActivity(embedded)
-  const original = activity.actions.find(a => a.externalExecution?.recoveryKey === key &&
-    same(a.user, embedded) && same(a.externalExecution.executor, owner))
+  const latest = previousStake(activity.actions, key, verified)
+  const release = useQuery({
+    queryKey: ["stake-cancellation", embedded, latest?.actionId],
+    enabled: !!latest && latest.intents.length === 1 &&
+      latest.externalExecution?.calls.every(call => call.status === "unsubmitted"),
+    queryFn: () => relayerService.getIntentRecoveryStatus(latest!.actionId, 0),
+    refetchInterval: query => query.state.data === "unresolved" ? 5000 : false,
+    retry: 1,
+  })
+  const cancelled = release.data === "cancelled" ? latest?.actionId : undefined
+  const original = previousStake(activity.actions, key, verified, cancelled)
   const execution = original?.externalExecution
   const [source, setSource] = useState<Asset | null>(null)
   const [checking, setChecking] = useState(false)
@@ -260,7 +281,7 @@ function Payment({ details, client, finish, embedded, setBusy }: PaymentProps & 
         !same(flow.assets.externalAddress, owner) || !same(flow.assets.embeddedWalletAddress, embedded))
         throw Error("Your wallet or quote changed. Review funding again.")
       const [history] = await Promise.all([relayerService.getWalletActions(embedded), recheck(false)])
-      if (history.some(a => a.externalExecution?.recoveryKey === key))
+      if (previousStake(history, key, verified, cancelled))
         throw Error("Check the original delegation before funding again.")
     },
     onSuccess: verifyPosition,
@@ -283,7 +304,7 @@ function Payment({ details, client, finish, embedded, setBusy }: PaymentProps & 
       const final = accepted.calls.at(-1)!
       if (final.status === "confirmed" && final.transactionHash) return await verifyPosition(final.transactionHash)
       if (status.actionId !== original.actionId || !status.canResumeExternalAction || !flow.canExecute ||
-        accepted.status === "failed" || !same(assets.externalAddress, owner) || !same(assets.embeddedWalletAddress, embedded))
+        accepted.calls.some(call => call.status === "conflict") || !same(assets.externalAddress, owner) || !same(assets.embeddedWalletAddress, embedded))
         throw Error("Wait for the original funding transaction to settle.")
       const delivery = original.intents[0]?.steps.filter(step => step.chainId === aztec.chainId).at(-1)
       const hash = delivery?.transactionHash
@@ -317,6 +338,9 @@ function Payment({ details, client, finish, embedded, setBusy }: PaymentProps & 
   )
   if (busy || original || status.pending || status.submissionStatus === "unknown" || status.canResumeExternalAction || status.step === "success") {
     const done = execution?.status === "complete"
+    const stopped = execution?.status === "failed" || execution?.status === "unverified-envelope" ||
+      original?.status === "error" || release.isError
+    const finalHash = execution?.calls.at(-1)?.transactionHash
     return (
       <>
         {terms}
@@ -324,12 +348,16 @@ function Payment({ details, client, finish, embedded, setBusy }: PaymentProps & 
         {execution?.calls.map((call, index) => (
           <p key={index}>{index === execution.calls.length - 1 ? "Delegation" : "Registry approval"} · {call.status}</p>
         ))}
-        <p role="status">{done ? "Verify your validator position." : status.statusMsg || "Checking the original delegation…"}</p>
+        {finalHash && isHash(finalHash) &&
+          <a href={`https://etherscan.io/tx/${finalHash}`} className="text-accent">View delegation transaction</a>}
+        <p role="status">{done ? "Verify your validator position." : stopped
+          ? "Delegation interrupted. Check wallet activity and the original transaction before continuing."
+          : status.statusMsg || "Checking the original delegation…"}</p>
         {(failure || status.error || activity.error) && <p role="alert">{failure || status.error || activity.error}</p>}
         {!busy && original && (done || status.canResumeExternalAction) &&
           <button type="button" className={primary}
-            onClick={() => done ? void continueOriginal() : requireTermsAcceptance(continueOriginal)}>
-            {done ? "Check position" : "Continue original delegation"}
+            onClick={done || hasAcceptedTerms ? continueOriginal : reviewTerms}>
+            {done ? "Check position" : hasAcceptedTerms ? "Continue original delegation" : "Review staking terms"}
           </button>}
       </>
     )
@@ -351,6 +379,7 @@ function Payment({ details, client, finish, embedded, setBusy }: PaymentProps & 
   return (
     <>
       {terms}
+      {cancelled && <p role="status">Previous funding cancelled. Review a new quote before continuing.</p>}
       <p>Use {units(balance)} in your wallet and receive {units(missing)} on Ethereum.</p>
       <label className="block">Pay from your connected wallet
         <select className="mt-2 w-full bg-ink p-3 text-parchment" value={source ? assetPositionId(source) : ""}
@@ -379,7 +408,9 @@ function Payment({ details, client, finish, embedded, setBusy }: PaymentProps & 
       {(status.error || (source && error)) && <p role="alert">{status.error || error}</p>}
       {source && !ready && !error && <p role="status">{selected ? "Checking quote and fees…" : "Check your funding balance."}</p>}
       <button type="button" className={primary} disabled={!ready || !flow.canExecute}
-        onClick={() => requireTermsAcceptance(() => void flow.submitPay())}>Fund and stake with Spice Flow</button>
+        onClick={hasAcceptedTerms ? () => void flow.submitPay() : reviewTerms}>
+        {hasAcceptedTerms ? "Fund and stake with Spice Flow" : "Review staking terms"}
+      </button>
     </>
   )
 }

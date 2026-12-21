@@ -44,6 +44,18 @@ export function fundingCalls(stake: Stake, amount: bigint, context: BuildActionC
 
 type Execution = NonNullable<AcceptedActionStatus["externalExecution"]>
 
+// Backend history includes cancelled requests and earlier successful delegations.
+// Only release an explicitly verified stake or a confirmed unspent cancellation.
+export function previousStake(actions: AcceptedActionStatus[], key: string, verified: string, cancelled?: string) {
+  const latest = actions.filter(a => a.externalExecution?.recoveryKey === key)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0]
+  const execution = latest?.externalExecution
+  if (!execution) return
+  if (verified && execution.status === "complete" && execution.calls.at(-1)?.transactionHash === verified) return
+  if (cancelled && latest.actionId === cancelled && execution.calls.every(call => call.status === "unsubmitted")) return
+  return latest
+}
+
 export function checkOriginal(stake: Stake, original: Execution) {
   const calls = original.calls.length === 2 ? [stake.approval, stake.delegation] : [stake.delegation]
   if (original.recoveryKey !== stakeKey(stake) || original.chainId !== aztec.chainId ||

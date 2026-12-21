@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, erc20Abi, parseAbiParameters } from "viem"
 import { StakingRegistryAbi as abi } from "../src/contracts/abis/StakingRegistry.ts"
-import { aztec, creditedAttester, checkDelivery, checkOriginal, fundingCalls, shortfall, stakeKey } from "../src/components/Provider/spiceStake.ts"
+import { aztec, creditedAttester, checkDelivery, checkOriginal, fundingCalls, previousStake, shortfall, stakeKey } from "../src/components/Provider/spiceStake.ts"
 
 const owner = "0x" + "11".repeat(20)
 const registry = "0x" + "22".repeat(20)
@@ -95,4 +95,19 @@ test("resuming requires original confirmed transfer from the funding wallet to t
   assert.throws(() => checkDelivery(registry, owner, threshold - 1n, hash, delivered))
   assert.throws(() => checkDelivery(registry, owner, threshold, hash, { ...delivered, status: "reverted" }))
   assert.throws(() => checkDelivery(registry, owner, threshold, hash, { ...delivered, logs: [] }))
+})
+
+test("a new review releases only the verified completion or exact unspent cancellation", () => {
+  const key = stakeKey(stake)
+  const done = { actionId: "old", createdAt: "2026-01-01", externalExecution: { ...execution, status: "complete",
+    calls: [{ status: "confirmed", transactionHash: hash }] } }
+  const pending = { actionId: "new", createdAt: "2026-01-02", externalExecution: { ...execution,
+    calls: [{ status: "unsubmitted" }] } }
+  assert.equal(previousStake([done], key, ""), done)
+  assert.equal(previousStake([done], key, hash), undefined)
+  assert.equal(previousStake([done, pending], key, hash), pending)
+  assert.equal(previousStake([pending, done], key, hash, "unrelated"), pending)
+  assert.equal(previousStake([pending, done], key, hash, pending.actionId), undefined)
+  pending.externalExecution.calls[0].status = "submitted"
+  assert.equal(previousStake([pending], key, hash, pending.actionId), pending)
 })
