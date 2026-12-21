@@ -1,4 +1,7 @@
-import { useState, useEffect, useRef } from "react"
+import { lazy, Suspense, useState, useEffect, useRef } from "react"
+import { useAccount } from "wagmi"
+import { config } from "@/config"
+import { useSafeApp } from "@/contexts/SafeContext"
 import { Icon } from "@/components/Icon"
 import { WalletConnectGuard } from "@/components/WalletConnectGuard"
 import { StepIndicator } from "@/components/StepIndicator"
@@ -21,6 +24,8 @@ import { useATPSelection } from "@/contexts/ATPSelectionContext"
 import type { ProviderDelegationForm, StakingSourceType } from "@/types/stakingForm"
 import { useProviderDetail, type ProviderDetail } from "@/hooks/providers/useProviderDetail"
 import type { StakeableATPData } from "@/hooks/atp/useMultipleStakeableAmounts"
+
+const SpiceStake = lazy(() => import("./SpiceStakeFunding"))
 
 interface StakingFlowFeatureProps {
   provider: ProviderDetail
@@ -95,6 +100,10 @@ function DelegationSteps({
 }
 
 export const ProviderStakingFlow = ({ provider }: StakingFlowFeatureProps) => {
+  const { address, connector } = useAccount()
+  const { isSafeApp } = useSafeApp()
+  const [funding, setFunding] = useState(false)
+  const canFund = config.chainId === 1 && address && !isSafeApp && connector?.id !== "safe"
   const navigation = useStakingNavigation(DELEGATION_STEPS_COUNT)
 
   const form = useProviderDelegationForm(provider)
@@ -205,6 +214,23 @@ export const ProviderStakingFlow = ({ provider }: StakingFlowFeatureProps) => {
     )
   }
 
+  if (canFund && funding) {
+    return (
+      <div className="glass p-4 sm:p-6">
+        <Suspense fallback={<p role="status">Loading wallet funding…</p>}>
+          <SpiceStake key={`${address}-${provider.id}`} owner={address} provider={provider}
+            onBack={() => setFunding(false)} />
+        </Suspense>
+      </div>
+    )
+  }
+
+  const fundingButton = canFund && (
+    <button type="button" className="mt-3 w-full btn-glass py-3 text-sm" onClick={() => setFunding(true)}>
+      {queueLength > 0 ? "Fund one stake from another chain" : "Check a Spice Flow stake"}
+    </button>
+  )
+
   if (queueLength === 0) {
     return (
       <div className="glass p-4 sm:p-6">
@@ -221,6 +247,7 @@ export const ProviderStakingFlow = ({ provider }: StakingFlowFeatureProps) => {
           <p className="text-parchment/70 text-sm">
             This provider is not currently accepting delegations. No sequencer keys available.
           </p>
+          {fundingButton}
         </div>
       </div>
     )
@@ -241,6 +268,7 @@ export const ProviderStakingFlow = ({ provider }: StakingFlowFeatureProps) => {
         {!selectedSource && (
           <>
             <DelegateStakeButton onClick={handleOpenModal} />
+            {fundingButton}
             <StakingFlowModal
               isOpen={isModalOpen}
               provider={provider}
