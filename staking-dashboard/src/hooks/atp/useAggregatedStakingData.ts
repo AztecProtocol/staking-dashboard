@@ -241,7 +241,7 @@ interface StakingApiResponse {
 /**
  * Fetches staking data from the API for a given beneficiary
  */
-async function fetchStakingData(beneficiary: Address): Promise<StakingApiResponse> {
+export async function fetchStakingData(beneficiary: Address): Promise<StakingApiResponse> {
   const response = await fetch(`${config.apiHost}/api/staking/${beneficiary}`)
 
   if (!response.ok) {

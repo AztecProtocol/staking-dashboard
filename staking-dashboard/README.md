@@ -142,3 +142,15 @@ cast call $GOVERNANCE "getBallot(uint256,address)" 0 $STAKER --rpc-url http://lo
 - **Voting delay**: Proposals must wait 300 seconds (dev config) before becoming Active
 - **Power locking**: Creating a proposal locks your tokens until the proposal is resolved
 - **Vote directions**: Use `true` for YES, `false` for NO
+
+### Cross-chain funding for a provider stake
+
+On Ethereum mainnet, connect a browser wallet and open a provider. Choose **Fund one stake from another chain** to review the AZTEC shortfall and the maximum source spend. Spicenet manages the Privy app and its allowed origins. The connected wallet signs the registry approval when needed and delegates one validator with itself as withdrawer and rewards recipient. The existing cart remains available for local balances, Safe wallets and token vaults.
+
+If interrupted, reopen the same provider with the same wallet to check the original action. A queued validator can take time to activate. Check the position again without paying a second time.
+
+Run the offline stake checks with Node 22.6 or later.
+
+```bash
+node --experimental-strip-types --test tests/spiceStake.test.mjs
+```
